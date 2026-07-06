@@ -3,7 +3,7 @@
 
 Subcommands:
   spawn    read a JSON batch spec on stdin, launch one `claude --bg` session per task
-  cleanup  stop a batch's sessions (default: most recent batch) and drop its registry
+  cleanup  stop a batch's sessions and drop its registry
   list     show registered batches, correlated with `claude agents --json` when available
 
 Sessions are top-level background Claude Code sessions (full settings/MCP/permission
@@ -16,21 +16,22 @@ Batch spec (stdin JSON for `spawn`):
       {"name": "alpha", "cwd": "/abs/dir", "prompt_file": "/abs/prompt.md",
        "model": "...", "permission_mode": "..."}          # model/permission_mode optional
     ],
-    "permission_mode": "inherit",   # batch default: inherit | acceptEdits | plan | bypassPermissions
+    "permission_mode": "inherit",   # batch default: inherit | bypassPermissions |
+                                    # any `claude --permission-mode` choice (acceptEdits, plan, ...)
     "model": "claude-fable-5",      # batch default model (optional)
-    "stagger_seconds": 60,          # sleep after FIRST launch so it warms the shared prompt cache
-    "cap": 12                       # raise the batch-size guard explicitly
+    "stagger_seconds": 60,          # sleep after the first launch so it warms the shared prompt cache
+    "cap": 12                       # raise the batch-size guard explicitly (hard max 25)
   }
 
 Exit codes: 0 ok; 1 precondition/spec error (nothing launched); 2 launch/stop failures.
 """
 
 import argparse
-import importlib  # noqa: F401  (kept: tests load this file via importlib)
 import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -38,7 +39,9 @@ import uuid
 from pathlib import Path
 
 CLAUDE_BIN = "claude"
+MIN_CLAUDE_VERSION = (2, 1, 198)  # first release with `--bg`
 DEFAULT_CAP = 12
+MAX_CAP = 25
 MAX_NAME_LEN = 80
 MAX_STAGGER = 3600
 LAUNCH_TIMEOUT = 90
@@ -47,17 +50,14 @@ LAUNCH_TIMEOUT = 90
 # and an unattended session deadlocks on the first permission prompt with nobody
 # attached. The two-flag pair is the form verified to work without a prior
 # bypassPermissionsModeAccepted opt-in in ~/.claude.json.
-PERMISSION_MODE_FLAGS = {
-    "inherit": [],
-    "acceptEdits": ["--permission-mode", "acceptEdits"],
-    "plan": ["--permission-mode", "plan"],
-    "bypassPermissions": [
-        "--dangerously-skip-permissions",
-        "--allow-dangerously-skip-permissions",
-    ],
-}
+BYPASS_FLAGS = ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"]
 
-MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+# `claude --permission-mode` choices as of 2.1.201. Unknown-but-well-formed values
+# are passed through with a warning so new CLI modes work without editing this file.
+KNOWN_PERMISSION_MODES = {"acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"}
+
+MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
+MODE_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 
 TOP_LEVEL_KEYS = {"sessions", "permission_mode", "model", "stagger_seconds", "cap"}
 SESSION_KEYS = {"name", "cwd", "prompt_file", "model", "permission_mode"}
@@ -65,6 +65,22 @@ SESSION_KEYS = {"name", "cwd", "prompt_file", "model", "permission_mode"}
 
 class SpecError(ValueError):
     """Batch spec is invalid; message is user-facing."""
+
+
+def warn(msg):
+    print(f"claude-parallel: {msg}", file=sys.stderr)
+
+
+def short_id(session_id):
+    return session_id[:8]
+
+
+def first_line(rc, out, err):
+    """One-line failure summary from a command result, preferring stderr."""
+    for stream in (err, out):
+        if stream and stream.strip():
+            return stream.strip().splitlines()[0]
+    return f"exit {rc}"
 
 
 # --- pure logic -------------------------------------------------------------
@@ -93,10 +109,12 @@ def parse_spec(text):
     cap = spec.get("cap", DEFAULT_CAP)
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         raise SpecError("'cap' must be a positive integer")
+    if cap > MAX_CAP:
+        raise SpecError(f"'cap' must not exceed {MAX_CAP}; split the work into multiple batches")
     if len(sessions) > cap:
         raise SpecError(
             f"batch has {len(sessions)} sessions, cap is {cap}; split the batch "
-            f"or set a higher \"cap\" explicitly"
+            f"or set a higher \"cap\" explicitly (needs the user's ok; hard max {MAX_CAP})"
         )
 
     stagger = spec.get("stagger_seconds", 0)
@@ -105,15 +123,9 @@ def parse_spec(text):
     if not (0 <= stagger <= MAX_STAGGER):
         raise SpecError(f"'stagger_seconds' must be between 0 and {MAX_STAGGER}")
 
-    batch_mode = spec.get("permission_mode", "inherit")
-    if batch_mode not in PERMISSION_MODE_FLAGS:
-        raise SpecError(
-            f"permission_mode must be one of: {', '.join(sorted(PERMISSION_MODE_FLAGS))}"
-        )
-
-    batch_model = spec.get("model")
-    if batch_model is not None:
-        _validate_model(batch_model, "spec")
+    _validate_mode(spec.get("permission_mode", "inherit"), "spec")
+    if spec.get("model") is not None:
+        _validate_model(spec["model"], "spec")
 
     seen_names = set()
     for i, s in enumerate(sessions):
@@ -137,15 +149,10 @@ def parse_spec(text):
             if not os.path.isabs(s[key]):
                 raise SpecError(f"sessions[{i}] '{key}' must be an absolute path: {s[key]}")
 
-        mode = s.get("permission_mode")
-        if mode is not None and mode not in PERMISSION_MODE_FLAGS:
-            raise SpecError(
-                f"sessions[{i}] permission_mode must be one of: "
-                f"{', '.join(sorted(PERMISSION_MODE_FLAGS))}"
-            )
-        model = s.get("model")
-        if model is not None:
-            _validate_model(model, f"sessions[{i}]")
+        if s.get("permission_mode") is not None:
+            _validate_mode(s["permission_mode"], f"sessions[{i}]")
+        if s.get("model") is not None:
+            _validate_model(s["model"], f"sessions[{i}]")
 
     return spec
 
@@ -159,8 +166,20 @@ def _validate_name(name, i):
         raise SpecError(f"sessions[{i}] name contains control characters")
 
 
+def _validate_mode(mode, where):
+    if mode == "inherit":
+        return
+    if not isinstance(mode, str) or not MODE_RE.fullmatch(mode):
+        raise SpecError(f"{where}: invalid permission_mode {mode!r}")
+    if mode not in KNOWN_PERMISSION_MODES:
+        warn(
+            f"{where}: permission_mode {mode!r} is unknown to this tool "
+            f"(known: inherit, {', '.join(sorted(KNOWN_PERMISSION_MODES))}); passing through"
+        )
+
+
 def _validate_model(model, where):
-    if not isinstance(model, str) or not MODEL_RE.match(model):
+    if not isinstance(model, str) or not MODEL_RE.fullmatch(model):
         raise SpecError(f"{where}: invalid model {model!r}")
 
 
@@ -187,21 +206,27 @@ def build_launch_argv(session, spec, prompt_text, session_id):
     if model:
         argv += ["--model", model]
     mode = session.get("permission_mode") or spec.get("permission_mode", "inherit")
-    argv += PERMISSION_MODE_FLAGS[mode]
+    if mode == "bypassPermissions":
+        argv += BYPASS_FLAGS
+    elif mode != "inherit":
+        argv += ["--permission-mode", mode]
     # A prompt whose first character is '-' would be parsed as a flag; a leading
     # space keeps the argv unambiguous and is semantically harmless in a prompt.
+    # (An end-of-options `--` separator would be cleaner, but the CLI's support
+    # for it is unverified — switch once one live parse test confirms it.)
     if prompt_text.startswith("-"):
         prompt_text = " " + prompt_text
     argv.append(prompt_text)
     return argv
 
 
-def new_batch_id(now=None, token=None):
-    ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
-    return f"{ts}-{token if token is not None else secrets.token_hex(2)}"
+def new_batch_id():
+    return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
 
 
-def state_dir():
+def state_dir(override=None):
+    if override:
+        return Path(override)
     base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
     return Path(base) / "claude-parallel"
 
@@ -218,56 +243,108 @@ def write_batch(sdir, batch):
     return path
 
 
+def valid_batch(obj):
+    return (
+        isinstance(obj, dict)
+        and isinstance(obj.get("batch_id"), str)
+        and isinstance(obj.get("sessions"), list)
+        and all(
+            isinstance(s, dict) and isinstance(s.get("session_id"), str) for s in obj["sessions"]
+        )
+    )
+
+
 def load_batches(sdir):
-    """All registered batches, oldest first (batch ids sort chronologically)."""
+    """All registered batches, sorted by batch id. Malformed files are skipped."""
     sdir = Path(sdir)
     if not sdir.is_dir():
         return []
     batches = []
     for p in sorted(sdir.glob("*.json")):
         try:
-            batches.append(json.loads(p.read_text(encoding="utf-8")))
+            obj = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            print(f"warning: skipping unreadable registry file {p}", file=sys.stderr)
+            warn(f"skipping unreadable registry file {p}")
+            continue
+        if not valid_batch(obj):
+            warn(f"skipping malformed registry file {p}")
+            continue
+        batches.append(obj)
     return batches
 
 
 def agents_by_session_id(agents_json_text):
-    """Map sessionId -> entry for background sessions in `claude agents --json` output."""
+    """Map sessionId -> entry for background sessions in `claude agents --json` output.
+
+    Returns None when the output is unusable — including a non-empty list where no
+    entry has the expected shape (a schema change must degrade to blind mode, not
+    read as "every session is gone").
+    """
     try:
         entries = json.loads(agents_json_text)
     except json.JSONDecodeError:
         return None
     if not isinstance(entries, list):
         return None
-    out = {}
-    for e in entries:
-        if isinstance(e, dict) and e.get("kind") == "background" and e.get("sessionId"):
-            out[e["sessionId"]] = e
-    return out
+    recognized = [
+        e for e in entries if isinstance(e, dict) and e.get("sessionId") and e.get("kind")
+    ]
+    if entries and not recognized:
+        return None
+    return {e["sessionId"]: e for e in recognized if e["kind"] == "background"}
+
+
+STOP_GONE_RE = re.compile(
+    r"not found|no such|no session|unknown|not running|already", re.IGNORECASE
+)
 
 
 # --- effects ----------------------------------------------------------------
 
 
 def run_command(argv, cwd=None, timeout=LAUNCH_TIMEOUT):
-    """Run a command; returns (returncode, combined output). Never raises."""
+    """Run a command; returns (returncode, stdout, stderr). Never raises."""
     try:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        out = (p.stdout or "") + (p.stderr or "")
-        return p.returncode, out.strip()
+        p = subprocess.run(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except FileNotFoundError:
-        return 127, f"{argv[0]}: not found on PATH"
+        return 127, "", f"{argv[0]}: not found on PATH"
+    except OSError as e:
+        return 127, "", f"{argv[0]}: {e}"
     except subprocess.TimeoutExpired:
-        return 124, (
+        return 124, "", (
             f"timed out after {timeout}s (--bg should return immediately; "
             f"check `claude agents` for a stray session)"
         )
 
 
+def preflight(runner):
+    """Verify the claude CLI exists and is new enough for --bg. Returns error or None."""
+    rc, out, err = runner([CLAUDE_BIN, "--version"], timeout=30)
+    if rc != 0:
+        return f"`claude --version` failed: {first_line(rc, out, err)}"
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    if not m:
+        warn(f"could not parse claude version from {out!r}; proceeding anyway")
+        return None
+    if tuple(int(g) for g in m.groups()) < MIN_CLAUDE_VERSION:
+        return (
+            f"claude {m.group(0)} is too old for --bg "
+            f"(needs >= {'.'.join(map(str, MIN_CLAUDE_VERSION))})"
+        )
+    return None
+
+
 def fetch_agents(runner):
     """sessionId -> entry map of live background sessions, or None if unavailable."""
-    rc, out = runner([CLAUDE_BIN, "agents", "--json"], timeout=30)
+    rc, out, _err = runner([CLAUDE_BIN, "agents", "--json"], timeout=30)
     if rc != 0:
         return None
     return agents_by_session_id(out)
@@ -277,13 +354,13 @@ def fetch_agents(runner):
 
 
 def cmd_spawn(args, runner=run_command, sleeper=time.sleep, sdir=None, stdin=None):
-    sdir = Path(sdir) if sdir else state_dir()
+    sdir = state_dir(sdir)
     text = (stdin if stdin is not None else sys.stdin).read()
     try:
         spec = parse_spec(text)
         prompts = load_prompts(spec)
     except SpecError as e:
-        print(f"claude-parallel: {e}", file=sys.stderr)
+        warn(str(e))
         return 1
 
     sessions = spec["sessions"]
@@ -293,101 +370,123 @@ def cmd_spawn(args, runner=run_command, sleeper=time.sleep, sdir=None, stdin=Non
     if args.dry_run:
         print(f"batch={batch_id} (dry run — nothing launched)")
         for s, prompt in zip(sessions, prompts):
-            argv = build_launch_argv(s, spec, prompt, "<uuid>")
+            argv = build_launch_argv(s, spec, prompt, str(uuid.uuid4()))
             shown = argv[:-1] + [f"<prompt from {s['prompt_file']}, {len(prompt)} chars>"]
             print(f"{s['name']}  cwd={s['cwd']}")
-            print(f"  {' '.join(shown)}")
+            print(f"  {shlex.join(shown)}")
         if stagger and len(sessions) > 1:
             print(f"(would sleep {stagger}s after the first launch to warm the prompt cache)")
         return 0
 
-    print(f"batch={batch_id}")
+    error = preflight(runner)
+    if error:
+        warn(error)
+        return 1
+
+    # Session ids are chosen here (--session-id) and the full planned registry is
+    # written before anything launches: a session can never exist without a
+    # registry entry, and an unwritable state dir aborts cleanly at exit 1.
+    planned = [
+        {
+            "name": s["name"],
+            "session_id": str(uuid.uuid4()),
+            "cwd": s["cwd"],
+            "prompt_file": s["prompt_file"],
+        }
+        for s in sessions
+    ]
     batch = {
         "batch_id": batch_id,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "sessions": [],
+        "sessions": planned,
     }
+    try:
+        write_batch(sdir, batch)
+    except OSError as e:
+        warn(f"cannot write registry under {sdir}: {e}")
+        return 1
+
+    print(f"batch={batch_id}")
+    launched = []
     failures = 0
-    for i, (s, prompt) in enumerate(zip(sessions, prompts)):
-        session_id = str(uuid.uuid4())
-        argv = build_launch_argv(s, spec, prompt, session_id)
-        rc, out = runner(argv, cwd=s["cwd"])
+    warmed = False
+    for i, (s, prompt, entry) in enumerate(zip(sessions, prompts, planned)):
+        argv = build_launch_argv(s, spec, prompt, entry["session_id"])
+        rc, out, err = runner(argv, cwd=s["cwd"])
         if rc != 0:
             failures += 1
-            first_line = out.splitlines()[0] if out else f"exit {rc}"
-            print(f"{s['name']}  FAILED  {first_line}")
-            if i == 0:
-                print(
-                    "claude-parallel: first launch failed — aborting batch "
-                    "(no other sessions attempted)",
-                    file=sys.stderr,
-                )
-                return 2
+            print(f"{s['name']}  FAILED  {first_line(rc, out, err)}")
+            # 127 = claude missing, 124 = wedged CLI: environmental, so every
+            # later launch would fail the same way — stop burning time on them.
+            if rc in (127, 124) or i == 0:
+                remaining = len(sessions) - i - 1
+                if remaining:
+                    warn(f"aborting batch — {remaining} session(s) not attempted")
+                break
             continue
-        batch["sessions"].append(
-            {
-                "name": s["name"],
-                "session_id": session_id,
-                "cwd": s["cwd"],
-                "prompt_file": s["prompt_file"],
-                "launch_output": out,
-            }
-        )
-        # Registry is rewritten after every launch so an interrupt (e.g. during
-        # the stagger sleep) never orphans an already-running session.
-        write_batch(sdir, batch)
-        print(f"{s['name']}  session={session_id[:8]}  ok")
-        if i == 0 and stagger and len(sessions) > 1:
-            print(
-                f"(sleeping {stagger}s so the first session warms the shared prompt cache)",
-                file=sys.stderr,
-            )
+        launched.append(entry)
+        print(f"{s['name']}  session={short_id(entry['session_id'])}  ok")
+        if not warmed and stagger and i + 1 < len(sessions):
+            warmed = True
+            warn(f"sleeping {stagger}s so the first session warms the shared prompt cache")
             sleeper(stagger)
 
-    if batch["sessions"]:
-        print(
-            f"monitor: claude agents    cleanup: claude-parallel cleanup {batch_id}",
-            file=sys.stderr,
-        )
+    # Rewrite the registry to hold only sessions that actually launched.
+    batch["sessions"] = launched
+    try:
+        if launched:
+            write_batch(sdir, batch)
+        else:
+            batch_path(sdir, batch_id).unlink()
+    except OSError as e:
+        warn(f"could not update registry: {e}")
+
+    if launched:
+        prog = sys.argv[0] or "claude-parallel"
+        warn(f"monitor: claude agents    cleanup: {prog} cleanup {batch_id}")
     return 2 if failures else 0
 
 
 def _select_batches(batches, batch_id, select_all):
+    """Pick target batches; a bare cleanup is only unambiguous with one batch."""
     if select_all:
         return batches
     if batch_id:
-        chosen = [b for b in batches if b["batch_id"] == batch_id]
-        if not chosen:
-            return None
-        return chosen
-    return batches[-1:]  # most recent
+        return [b for b in batches if b["batch_id"] == batch_id] or None
+    if len(batches) == 1:
+        return batches
+    return None
 
 
 def cmd_cleanup(args, runner=run_command, sdir=None):
-    sdir = Path(sdir) if sdir else state_dir()
+    if args.batch_id and args.all:
+        warn("pass either a batch id or --all, not both")
+        return 1
+    sdir = state_dir(sdir)
     batches = load_batches(sdir)
     if not batches:
-        print("claude-parallel: no registered batches — nothing to clean up", file=sys.stderr)
+        warn("no registered batches — nothing to clean up")
         return 1
     chosen = _select_batches(batches, args.batch_id, args.all)
     if chosen is None:
-        print(f"claude-parallel: unknown batch id: {args.batch_id}", file=sys.stderr)
+        if args.batch_id:
+            warn(f"unknown batch id: {args.batch_id}")
+        else:
+            warn("multiple batches registered — name one, or use --all:")
+            for b in batches:
+                warn(f"  {b['batch_id']}  ({len(b['sessions'])} session(s))")
         return 1
 
     if args.dry_run:
         for b in chosen:
             print(f"batch={b['batch_id']} (dry run — nothing stopped)")
             for s in b["sessions"]:
-                print(f"would stop  {s['name']}  session={s['session_id'][:8]}")
+                print(f"would stop  {s['name']}  session={short_id(s['session_id'])}")
         return 0
 
-    live = fetch_agents(runner)  # None => listing unavailable; still attempt stops
+    live = fetch_agents(runner)  # None => listing unavailable; attempt stops blind
     if live is None:
-        print(
-            "claude-parallel: `claude agents --json` unavailable; "
-            "attempting stops blind",
-            file=sys.stderr,
-        )
+        warn("`claude agents --json` unavailable; attempting stops blind")
 
     any_failed = False
     for b in chosen:
@@ -395,20 +494,29 @@ def cmd_cleanup(args, runner=run_command, sdir=None):
         batch_failed = False
         for s in b["sessions"]:
             sid = s["session_id"]
-            short = sid[:8]
-            if live is not None and sid not in live:
-                print(f"gone     {s['name']}  session={short}")
+            entry = {"id": sid} if live is None else live.get(sid)
+            if entry is None:
+                print(f"gone     {s['name']}  session={short_id(sid)}")
                 continue
             # Stop only ids from our own registry; unrelated background
-            # sessions are never touched.
-            stop_id = live[sid].get("id", short) if live is not None else short
-            rc, out = runner([CLAUDE_BIN, "stop", stop_id], timeout=30)
-            if rc == 0:
-                print(f"stopped  {s['name']}  session={short}")
-            else:
-                batch_failed = True
-                first_line = out.splitlines()[0] if out else f"exit {rc}"
-                print(f"FAILED   {s['name']}  session={short}  {first_line}")
+            # sessions are never touched. Prefer the id `claude agents`
+            # reports; blind mode falls back to full-uuid then short form.
+            candidates = [entry.get("id") or sid]
+            if live is None:
+                candidates.append(short_id(sid))
+            for attempt, stop_id in enumerate(candidates):
+                rc, out, err = runner([CLAUDE_BIN, "stop", stop_id], timeout=30)
+                if rc == 0:
+                    print(f"stopped  {s['name']}  session={short_id(sid)}")
+                    break
+                msg = first_line(rc, out, err)
+                if STOP_GONE_RE.search(msg) and attempt == len(candidates) - 1:
+                    # Idempotent: a session that already exited is cleaned up.
+                    print(f"gone     {s['name']}  session={short_id(sid)}")
+                    break
+                if attempt == len(candidates) - 1:
+                    batch_failed = True
+                    print(f"FAILED   {s['name']}  session={short_id(sid)}  {msg}")
         if batch_failed:
             any_failed = True
         else:
@@ -417,16 +525,13 @@ def cmd_cleanup(args, runner=run_command, sdir=None):
             except OSError:
                 pass
     if any_failed:
-        print(
-            "claude-parallel: some stops failed; registry kept for retry",
-            file=sys.stderr,
-        )
+        warn("some stops failed; registry kept for retry")
         return 2
     return 0
 
 
 def cmd_list(args, runner=run_command, sdir=None):
-    sdir = Path(sdir) if sdir else state_dir()
+    sdir = state_dir(sdir)
     batches = load_batches(sdir)
     if not batches:
         print("no registered batches")
@@ -442,9 +547,9 @@ def cmd_list(args, runner=run_command, sdir=None):
                 status = live[sid].get("status", "running")
             else:
                 status = "not running"
-            print(f"  {s['name']}  session={sid[:8]}  {status}")
+            print(f"  {s['name']}  session={short_id(sid)}  {status}")
     if live is None:
-        print("(`claude agents --json` unavailable; live status unknown)", file=sys.stderr)
+        warn("`claude agents --json` unavailable; live status unknown")
     return 0
 
 
@@ -462,7 +567,7 @@ def make_parser():
     sp.add_argument("--dry-run", action="store_true", help="print launch commands, start nothing")
     sp.set_defaults(func=cmd_spawn)
 
-    cp = sub.add_parser("cleanup", help="stop a batch's sessions (default: most recent)")
+    cp = sub.add_parser("cleanup", help="stop a batch's sessions")
     cp.add_argument("batch_id", nargs="?", help="batch to stop (see `claude-parallel list`)")
     cp.add_argument("--all", action="store_true", help="stop every registered batch")
     cp.add_argument("--dry-run", action="store_true", help="show what would be stopped")

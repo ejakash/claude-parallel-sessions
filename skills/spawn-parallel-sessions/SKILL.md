@@ -75,10 +75,10 @@ Each session entry needs:
 Batch-level options (all optional):
 - **`stagger_seconds`** (default 0): sleep after the *first* launch so it warms the shared prompt-cache prefix; the rest then read it at ~0.1× cost. **Set 45–60 for batches of 3+.** The spawn command blocks for that long — set your Bash timeout accordingly.
 - **`model`**: default model for all sessions (per-session `model` overrides).
-- **`permission_mode`**: `inherit` (default) | `acceptEdits` | `plan` | `bypassPermissions`.
-- **`cap`** (default 12): batch-size guard; raise explicitly for a deliberately larger batch.
+- **`permission_mode`**: `inherit` (default) | `bypassPermissions` | any `claude --permission-mode` choice (`acceptEdits`, `plan`, `auto`, `manual`, `dontAsk`).
+- **`cap`** (default 12, hard max 25): batch-size guard. **Never raise it on your own** — a cap error means ask the user whether they really want a batch that big.
 
-Pass all the user's tasks in a single invocation. If the script rejects the batch, relay the error to the user. `--dry-run` prints the exact launch commands without starting anything — use it when unsure about a spec.
+Pass all the user's tasks in a single invocation. If the script rejects the batch, relay the error to the user. `--dry-run` prints the launch commands (prompt text elided) without starting anything — use it when unsure about a spec.
 
 ## Permission Modes (Critical)
 
@@ -96,12 +96,12 @@ The script prints `batch=<id>` plus one `<name>  session=<uuid8>  ok` line per s
 When the user wants the batch gone — "clean up", "stop the spawned sessions", "kill the batch":
 
 ```bash
-~/bin/claude-parallel cleanup            # most recent batch
-~/bin/claude-parallel cleanup <batch-id> # a specific batch
-~/bin/claude-parallel cleanup --all      # every registered batch
+~/bin/claude-parallel cleanup <batch-id> # the id spawn printed — preferred form
+~/bin/claude-parallel cleanup            # works only when exactly one batch is registered
+~/bin/claude-parallel cleanup --all      # every registered batch (all conversations!)
 ```
 
-It stops only sessions from its own registry — other background sessions the user is running are never touched. `claude stop` keeps each session's conversation, so anything worth keeping can still be resumed with `claude attach <id>`.
+Use the batch id from your own spawn output. The bare form deliberately refuses to guess when several batches are registered (another conversation may have spawned one); `--all` stops batches from *every* conversation, so use it only when the user means everything. Cleanup stops only sessions from its own registry — other background sessions the user is running are never touched. `claude stop` keeps each session's conversation, so anything worth keeping can still be resumed with `claude attach <id>`.
 
 ## Common Mistakes
 
@@ -113,6 +113,7 @@ It stops only sessions from its own registry — other background sessions the u
 | Forgetting a per-task constraint the user mentioned | Re-read the user's message; bake every named constraint into its session's prompt |
 | Hand-rolling `claude --bg` loops or shell iteration | Use the JSON contract; the script does validation, registry, stagger |
 | Choosing `bypassPermissions` without asking | Ask the user; default `inherit` is the safe choice |
+| Raising `cap` to make a cap error go away | Ask the user first; the cap exists to stop runaway fan-outs |
 | Firing 5+ sessions with no stagger | Set `stagger_seconds` 45–60 so the first session warms the prompt cache |
 | Autonomous spawn on implicit trigger | Confirm with one-line question first |
 | Polling/narrating spawned sessions | Stop after launch — they're independent |

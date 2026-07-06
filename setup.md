@@ -44,7 +44,7 @@ printf '{"sessions":[{"name":"verify","cwd":"%s","prompt_file":"/tmp/cps-verify.
   | ~/bin/claude-parallel spawn --dry-run
 ```
 
-You should see the exact `claude --bg ...` command it would run. For a live check, in a Claude Code session ask: *"do these three things in parallel sessions: (a) … (b) … (c) …"* — the agent should invoke the `spawn-parallel-sessions` skill, and the sessions appear in `claude agents`.
+You should see the `claude --bg ...` command it would run (prompt text elided). For a live check, in a Claude Code session ask: *"do these three things in parallel sessions: (a) … (b) … (c) …"* — the agent should invoke the `spawn-parallel-sessions` skill, and the sessions appear in `claude agents`.
 
 Run the unit tests with `python3 -m unittest discover -s tests` from the repo root.
 
