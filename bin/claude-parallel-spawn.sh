@@ -193,5 +193,9 @@ done
 
 for i in $(seq 0 $((N-1))); do
   label=$(jq -r ".sessions[$i].label" <<<"$JSON")
-  printf '%s  pane=%s\n' "$label" "${P[$i]}"
+  # Strip control bytes (incl. ESC) before echoing to the dashboard pane so a
+  # label can't smuggle ANSI/OSC escape sequences into the terminal. Printable
+  # UTF-8 is preserved (only C0 controls + DEL are removed).
+  safe_label=$(printf '%s' "$label" | tr -d '\000-\037\177')
+  printf '%s  pane=%s\n' "$safe_label" "${P[$i]}"
 done
