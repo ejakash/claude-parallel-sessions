@@ -46,6 +46,17 @@ for i in $(seq 0 $((N-1))); do
   label=$( jq -r ".spawned[$i].label"   "$REGISTRY")
   pane=$(  jq -r ".spawned[$i].pane_id" "$REGISTRY")
 
+  # The registry lives in world-writable /tmp, so a tampered entry could carry an
+  # arbitrary pane_id or a label with terminal escape sequences. wezterm pane ids
+  # are always integers — refuse anything else rather than hand it to kill-pane
+  # (which would let a planted registry kill unrelated panes) — and strip control
+  # bytes from the label before echoing it (printable UTF-8 is preserved).
+  label=$(printf '%s' "$label" | tr -d '\000-\037\177')
+  if ! [[ "$pane" =~ ^[0-9]+$ ]]; then
+    printf 'skipped %s  (invalid pane id in registry)\n' "$label"
+    continue
+  fi
+
   # kill-pane returns non-zero if the pane is already gone; treat that as ok.
   if "$WT" cli kill-pane --pane-id "$pane" >/dev/null 2>&1; then
     printf 'killed  %s  pane=%s\n' "$label" "$pane"
