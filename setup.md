@@ -21,7 +21,7 @@ None — paths are user-relative (`~/bin/`, `~/.claude/skills/`).
 mkdir -p ~/bin
 ln -sf <REPO_PATH>/bin/claude-parallel-spawn.sh ~/bin/claude-parallel-spawn.sh
 ln -sf <REPO_PATH>/bin/claude-parallel-cleanup.sh ~/bin/claude-parallel-cleanup.sh
-ln -sf <REPO_PATH>/skills/spawn-parallel-sessions ~/.claude/skills/spawn-parallel-sessions  # <-- edit per machine: repo clone path
+ln -sfn <REPO_PATH>/skills/spawn-parallel-sessions ~/.claude/skills/spawn-parallel-sessions  # <-- edit per machine: repo clone path (-n: re-running must replace the symlink, not create one inside the repo dir)
 ```
 
 Confirm `~/bin` is on `$PATH` (most distros include it for login shells; if not, add `export PATH="$HOME/bin:$PATH"` to `~/.bashrc`).
