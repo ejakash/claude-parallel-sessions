@@ -12,6 +12,7 @@
 # Output (stdout):
 #   killed <label>  pane=<id>
 #   missing <label> pane=<id>     (kill-pane reported pane gone)
+#   skipped <label> (invalid pane id in registry)
 #
 # Exit codes:
 #   0  cleanup ran (some kills may have failed; check stdout)
@@ -34,6 +35,11 @@ if [[ ! -f "$REGISTRY" ]]; then
   err "no registry at $REGISTRY — nothing to clean up"
   exit 1
 fi
+# /tmp is world-writable and the registry name is predictable — refuse a
+# planted symlink or another user's file rather than act on its contents
+# (or rm it through a symlink).
+[[ ! -L "$REGISTRY" && -O "$REGISTRY" ]] \
+  || { err "registry $REGISTRY is not a regular file owned by you; refusing"; exit 1; }
 
 N=$(jq '.spawned | length' "$REGISTRY")
 if (( N == 0 )); then
@@ -45,6 +51,17 @@ fi
 for i in $(seq 0 $((N-1))); do
   label=$( jq -r ".spawned[$i].label"   "$REGISTRY")
   pane=$(  jq -r ".spawned[$i].pane_id" "$REGISTRY")
+
+  # A tampered or corrupt entry could carry an arbitrary pane_id or a label
+  # with terminal escape sequences. wezterm pane ids are always integers —
+  # refuse anything else rather than hand it to kill-pane (which would let a
+  # planted registry kill unrelated panes) — and strip control bytes from the
+  # label before echoing it (printable UTF-8 is preserved).
+  label=$(printf '%s' "$label" | tr -d '\000-\037\177')
+  if ! [[ "$pane" =~ ^[0-9]+$ ]]; then
+    printf 'skipped %s  (invalid pane id in registry)\n' "$label"
+    continue
+  fi
 
   # kill-pane returns non-zero if the pane is already gone; treat that as ok.
   if "$WT" cli kill-pane --pane-id "$pane" >/dev/null 2>&1; then
