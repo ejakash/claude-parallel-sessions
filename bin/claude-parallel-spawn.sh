@@ -69,12 +69,13 @@ DASH="$WEZTERM_PANE"
 # The bash command run inside each spawned pane: cd into target cwd, then
 # exec claude with the prompt file's contents as the prompt argv. $(< "$pf")
 # is evaluated inside the spawned shell so prompt text never crosses any
-# intermediate argv.
+# intermediate argv. The "--" stops claude's option parsing: without it a
+# prompt starting with "-" (e.g. a markdown list) dies with "unknown option".
 session_cmd() {
   local idx=$1 cwd pf
   cwd=$(jq -r ".sessions[$idx].cwd"         <<<"$JSON")
   pf=$( jq -r ".sessions[$idx].prompt_file" <<<"$JSON")
-  printf 'cd %q && exec claude "$(< %q)"' "$cwd" "$pf"
+  printf 'cd %q && exec claude -- "$(< %q)"' "$cwd" "$pf"
 }
 
 # split_spawn <target_pane> <right|bottom> <percent> <session_idx>
@@ -178,7 +179,17 @@ done
 # --- registry (for cleanup) -----------------------------------------------
 
 REGISTRY="/tmp/claude-parallel-spawn-${DASH}.json"
-[[ -f "$REGISTRY" ]] || printf '{"spawned":[]}\n' > "$REGISTRY"
+# The registry lives in world-writable /tmp under a predictable name. Refuse a
+# pre-existing path that isn't a plain file owned by us (e.g. a planted
+# symlink — writing through one would clobber an arbitrary file), and create
+# it with noclobber so the open is O_EXCL and can't follow a symlink either.
+if [[ -e "$REGISTRY" || -L "$REGISTRY" ]]; then
+  [[ -f "$REGISTRY" && ! -L "$REGISTRY" && -O "$REGISTRY" ]] \
+    || { err "registry $REGISTRY exists but is not a regular file owned by you; remove it and re-run"; exit 2; }
+else
+  (set -C; printf '{"spawned":[]}\n' > "$REGISTRY") \
+    || { err "failed to create registry $REGISTRY"; exit 2; }
+fi
 
 for i in $(seq 0 $((N-1))); do
   label=$(jq -r ".sessions[$i].label" <<<"$JSON")
@@ -193,5 +204,9 @@ done
 
 for i in $(seq 0 $((N-1))); do
   label=$(jq -r ".sessions[$i].label" <<<"$JSON")
-  printf '%s  pane=%s\n' "$label" "${P[$i]}"
+  # Strip control bytes (incl. ESC) before echoing to the dashboard pane so a
+  # label can't smuggle ANSI/OSC escape sequences into the terminal. Printable
+  # UTF-8 is preserved (only C0 controls + DEL are removed).
+  safe_label=$(printf '%s' "$label" | tr -d '\000-\037\177')
+  printf '%s  pane=%s\n' "$safe_label" "${P[$i]}"
 done
